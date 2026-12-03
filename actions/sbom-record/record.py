@@ -1,24 +1,31 @@
-"""Record a deployed image's SBOM and the deploy itself, as raw objects in GCS.
+"""Record a deployed image's SBOM, its Grype findings and the deploy, for opteryx.sbom.
 
-Run by action.yml. Standard library only. Environment: IMAGE, WORKLOAD, PLATFORM, TOKEN
-(a Google access token), and the GITHUB_* variables Actions sets.
+Run by action.yml in two phases. Standard library only, apart from rugo for Parquet.
+Environment: IMAGE, WORKLOAD, PLATFORM, TOKEN (a Google access token), OUT (a directory),
+GRYPE_VERSION, and the GITHUB_* variables Actions sets.
 
-Writes, in gs://mabel_logs (raw objects; the lasting record is the opteryx.sbom dataset):
+  record.py prepare
+      Resolves the image to the digest Cloud Run records, and writes Parquet for the
+      upload steps into OUT:
+        workload_runs_image.parquet   always: this deploy
+        image.parquet, image_contains_package.parquet, findings.parquet
+                                      only for a digest not yet loaded
+      The raw SBOM goes to gs://mabel_logs/sbom/images/ once per digest; when it is
+      already there it is read back, not generated again.
 
-  sbom/images/sha256-<hex>.cdx.json
-      Syft's CycloneDX SBOM of the image, written once per digest. If it already exists
-      Syft does not run (no duplicate generation for the same digest).
-
-  sbom/deploys/<YYYY-MM-DD>/<time>-<hex12>-<run id>-<attempt>.json
-      One per deploy, always: workload, image digest, repository, commit, run. These give
-      workload_runs_image and the digest -> repo + commit provenance.
+  record.py mark
+      After every upload succeeded: writes gs://mabel_logs/sbom/loaded/<digest>, so the
+      next deploy of this digest uploads only its deploy row. Written last so a failed
+      upload is retried by the next deploy, never skipped.
+      shortcut: the bucket deletes objects after ~60 days, so a CI redeploy of the same
+      digest after that uploads its image rows again; dedupe on digest if that happens.
 """
 
 import datetime
 import json
 import os
 import subprocess
-import tempfile
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,6 +44,27 @@ ACCEPT = ", ".join(
 INDEX_TYPES = {
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
+}
+
+# Declared, not inferred: the same in action.yml's `declare` for each dataset.
+SCHEMAS = {
+    "image": {
+        "digest": "VARCHAR", "image": "VARCHAR", "repository": "VARCHAR", "commit_sha": "VARCHAR",
+        "sbom_object": "VARCHAR", "recorded_at": "TIMESTAMP[us]",
+    },
+    "image_contains_package": {
+        "digest": "VARCHAR", "purl": "VARCHAR", "name": "VARCHAR", "version": "VARCHAR",
+        "type": "VARCHAR", "locations": "VARCHAR",
+    },
+    "findings": {
+        "digest": "VARCHAR", "vulnerability_id": "VARCHAR", "severity": "VARCHAR", "purl": "VARCHAR",
+        "name": "VARCHAR", "version": "VARCHAR", "fix_state": "VARCHAR", "fix_versions": "VARCHAR",
+        "aliases": "VARCHAR", "grype_version": "VARCHAR", "scanned_at": "TIMESTAMP[us]",
+    },
+    "workload_runs_image": {
+        "workload_id": "VARCHAR", "digest": "VARCHAR", "repository": "VARCHAR", "commit_sha": "VARCHAR",
+        "run_url": "VARCHAR", "deployed_at": "TIMESTAMP[us]",
+    },
 }
 
 
@@ -83,9 +111,37 @@ def resolve(image: str, platform: str, token: str) -> str:
     return f"{repository}@{header_digest}"
 
 
+def canonical_purl(purl: str) -> str:
+    """The purl spec's canonical form: lower-case type, PyPI names normalised, qualifiers
+    sorted with empty ones dropped. The join key to the platform's package vertex."""
+    if not purl.startswith("pkg:"):
+        raise ValueError(f"not a purl: {purl!r}")
+    rest, _, subpath = purl[4:].partition("#")
+    rest, _, qualifiers = rest.partition("?")
+    path, at, version = rest.partition("@")
+    type_, _, name_path = path.partition("/")
+    type_ = type_.lower()
+    if type_ == "pypi":
+        namespace, _, name = name_path.rpartition("/")
+        name = name.lower().replace("_", "-")
+        name_path = f"{namespace}/{name}" if namespace else name
+    pairs = sorted((k.lower(), v) for k, _, v in (q.partition("=") for q in qualifiers.split("&") if q) if v)
+    out = f"pkg:{type_}/{name_path}"
+    if at:
+        out += f"@{version}"
+    if pairs:
+        out += "?" + "&".join(f"{k}={v}" for k, v in pairs)
+    if subpath:
+        out += f"#{subpath}"
+    return out
+
+
+def _object_url(name: str) -> str:
+    return f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o/{urllib.parse.quote(name, safe='')}"
+
+
 def object_exists(name: str, token: str) -> bool:
-    url = f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o/{urllib.parse.quote(name, safe='')}"
-    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    request = urllib.request.Request(_object_url(name), headers={"Authorization": f"Bearer {token}"})
     try:
         with urllib.request.urlopen(request, timeout=30):
             return True
@@ -93,6 +149,12 @@ def object_exists(name: str, token: str) -> bool:
         if error.code == 404:
             return False
         raise
+
+
+def read_object(name: str, token: str) -> bytes:
+    request = urllib.request.Request(_object_url(name) + "?alt=media", headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        return response.read()
 
 
 def create_object(name: str, body: bytes, token: str) -> bool:
@@ -114,7 +176,7 @@ def create_object(name: str, body: bytes, token: str) -> bool:
         raise
 
 
-def generate_sbom(image: str, token: str) -> bytes:
+def generate_sbom(image: str, token: str, path: str) -> None:
     repository, _ = split_reference(image)
     env = dict(
         os.environ,
@@ -122,60 +184,145 @@ def generate_sbom(image: str, token: str) -> bytes:
         SYFT_REGISTRY_AUTH_USERNAME="oauth2accesstoken",
         SYFT_REGISTRY_AUTH_PASSWORD=token,
     )
-    with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, "sbom.cdx.json")
-        subprocess.run(["syft", "scan", f"registry:{image}", "-o", f"cyclonedx-json={path}"], env=env, check=True)
-        with open(path, "rb") as f:
-            body = f.read()
-    sbom = json.loads(body)
+    subprocess.run(["syft", "scan", f"registry:{image}", "-o", f"cyclonedx-json={path}"], env=env, check=True)
+
+
+def package_rows(digest: str, sbom: dict) -> list[dict]:
+    """One row per (digest, canonical purl); a package installed in several places is one
+    row, its paths merged into `locations` (a JSON array)."""
     if sbom.get("bomFormat") != "CycloneDX" or not sbom.get("components"):
-        raise ValueError(f"{image}: Syft produced no CycloneDX components")
-    return body
+        raise ValueError("the SBOM has no CycloneDX components")
+    rows: dict[str, dict] = {}
+    for component in sbom["components"]:
+        if not component.get("purl"):
+            continue  # files and the like: inventory detail, not packages
+        purl = canonical_purl(component["purl"])
+        paths = {
+            p["value"]
+            for p in component.get("properties", [])
+            if p["name"].startswith("syft:location:") and p["name"].endswith(":path")
+        }
+        row = rows.setdefault(
+            purl,
+            {"digest": digest, "purl": purl, "name": component.get("name"), "version": component.get("version"),
+             "type": purl[4:].partition("/")[0], "locations": set()},
+        )
+        row["locations"] |= paths
+    for row in rows.values():
+        row["locations"] = json.dumps(sorted(row["locations"]))
+    return list(rows.values())
 
 
-def main() -> None:
+def finding_rows(digest: str, grype: dict, grype_version: str, scanned_at: str) -> list[dict]:
+    """One row per (vulnerability, package): Grype reports a match once per way it matched."""
+    rows: dict[tuple[str, str], dict] = {}
+    for match in grype["matches"]:
+        vulnerability, artifact = match["vulnerability"], match["artifact"]
+        purl = canonical_purl(artifact["purl"]) if artifact.get("purl") else None
+        key = (vulnerability["id"], purl or f"{artifact['name']}@{artifact['version']}")
+        fix = vulnerability.get("fix") or {}
+        rows.setdefault(
+            key,
+            {"digest": digest, "vulnerability_id": vulnerability["id"], "severity": vulnerability.get("severity"),
+             "purl": purl, "name": artifact["name"], "version": artifact["version"],
+             "fix_state": fix.get("state"), "fix_versions": ",".join(fix.get("versions") or []),
+             "aliases": ",".join(sorted({r["id"] for r in match.get("relatedVulnerabilities") or []})),
+             "grype_version": grype_version, "scanned_at": scanned_at},
+        )
+    return list(rows.values())
+
+
+def write_parquet(rows: list[dict], dataset: str, out: str) -> None:
+    from rugo.jsonl import read_jsonl
+    from rugo.parquet import write_parquet as to_parquet
+
+    ndjson = os.path.join(out, f"{dataset}.ndjson")
+    with open(ndjson, "w") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
+    with read_jsonl(ndjson, explicit_schema=SCHEMAS[dataset]) as reader:
+        morsels = list(reader)
+    assert len(morsels) == 1, f"expected one morsel from read_jsonl, got {len(morsels)}"
+    with open(os.path.join(out, f"{dataset}.parquet"), "wb") as f:
+        f.write(to_parquet(morsels[0]))
+
+
+def names(digest: str) -> tuple[str, str]:
+    hex_digest = digest.removeprefix("sha256:")
+    return f"{PREFIX}/images/sha256-{hex_digest}.cdx.json", f"{PREFIX}/loaded/sha256-{hex_digest}"
+
+
+def prepare() -> None:
     env = os.environ
-    token = env["TOKEN"]
+    token, out = env["TOKEN"], env["OUT"]
     workload = env["WORKLOAD"]
     if not workload.startswith("//"):
         raise ValueError(f"WORKLOAD must be a Cloud Asset name (//<service>/...), got {workload!r}")
+    os.makedirs(out, exist_ok=True)
 
     image = resolve(env["IMAGE"], env["PLATFORM"], token)
     digest = image.rpartition("@")[2]
-    hex_digest = digest.removeprefix("sha256:")
-    sbom_name = f"{PREFIX}/images/sha256-{hex_digest}.cdx.json"
+    sbom_name, loaded_name = names(digest)
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
+    run_url = f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}"
 
-    if object_exists(sbom_name, token):
-        sbom_state = "already recorded"
-    else:
-        written = create_object(sbom_name, generate_sbom(image, token), token)
-        sbom_state = "generated" if written else "written concurrently by another deploy"
-
-    now = datetime.datetime.now(datetime.timezone.utc)
-    record = {
-        "workload_id": workload,
-        "image": image,
-        "digest": digest,
-        "platform": env["PLATFORM"],
-        "repository": env["GITHUB_REPOSITORY"],
-        "commit_sha": env["GITHUB_SHA"],
-        "run_url": f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}",
-        "deployed_at": now.isoformat(),
-        "sbom_object": f"gs://{BUCKET}/{sbom_name}",
-    }
-    deploy_name = (
-        f"{PREFIX}/deploys/{now:%Y-%m-%d}/{now:%H%M%S}-{hex_digest[:12]}"
-        f"-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}.json"
+    write_parquet(
+        [{"workload_id": workload, "digest": digest, "repository": env["GITHUB_REPOSITORY"],
+          "commit_sha": env["GITHUB_SHA"], "run_url": run_url, "deployed_at": now}],
+        "workload_runs_image", out,
     )
-    if not create_object(deploy_name, json.dumps(record).encode(), token):
-        raise RuntimeError(f"gs://{BUCKET}/{deploy_name} already exists: deploy records must be unique")
 
+    new = not object_exists(loaded_name, token)
+    findings = 0
+    if new:
+        sbom_path = os.path.join(out, "sbom.cdx.json")
+        if object_exists(sbom_name, token):
+            with open(sbom_path, "wb") as f:
+                f.write(read_object(sbom_name, token))
+            sbom_state = "read back (generated by an earlier deploy)"
+        else:
+            generate_sbom(image, token, sbom_path)
+            with open(sbom_path, "rb") as f:
+                written = create_object(sbom_name, f.read(), token)
+            sbom_state = "generated" if written else "generated (another deploy stored it first)"
+        with open(sbom_path) as f:
+            sbom = json.load(f)
+
+        grype_path = os.path.join(out, "grype.json")
+        subprocess.run(["grype", f"sbom:{sbom_path}", "-o", "json", "--file", grype_path], check=True)
+        with open(grype_path) as f:
+            grype = json.load(f)
+
+        packages = package_rows(digest, sbom)
+        found = finding_rows(digest, grype, env["GRYPE_VERSION"], now)
+        findings = len(found)
+        write_parquet(
+            [{"digest": digest, "image": image, "repository": env["GITHUB_REPOSITORY"],
+              "commit_sha": env["GITHUB_SHA"], "sbom_object": f"gs://{BUCKET}/{sbom_name}", "recorded_at": now}],
+            "image", out,
+        )
+        write_parquet(packages, "image_contains_package", out)
+        if found:
+            write_parquet(found, "findings", out)
+        summary = f"SBOM {sbom_state}: {len(packages)} packages, {findings} findings"
+    else:
+        summary = "already loaded into opteryx.sbom; only this deploy is recorded"
+
+    with open(env["GITHUB_OUTPUT"], "a") as f:
+        f.write(f"new={'true' if new else 'false'}\nfindings={findings}\ndigest={digest}\n")
     with open(env["GITHUB_STEP_SUMMARY"], "a") as f:
-        f.write(f"SBOM for `{image}`: {sbom_state} (`gs://{BUCKET}/{sbom_name}`)\n\n")
-        f.write(f"deploy recorded: `gs://{BUCKET}/{deploy_name}`\n")
-    print(f"sbom {sbom_state}: gs://{BUCKET}/{sbom_name}")
-    print(f"deploy recorded: gs://{BUCKET}/{deploy_name}")
+        f.write(f"`{image}`: {summary}\n\n")
+    print(f"{image}: {summary}")
+
+
+def mark() -> None:
+    env = os.environ
+    _, loaded_name = names(env["DIGEST"])
+    body = json.dumps({"loaded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                       "run_id": env["GITHUB_RUN_ID"], "repository": env["GITHUB_REPOSITORY"]}).encode()
+    if not create_object(loaded_name, body, env["TOKEN"]):
+        print(f"gs://{BUCKET}/{loaded_name} already written by a concurrent deploy")
 
 
 if __name__ == "__main__":
-    main()
+    {"prepare": prepare, "mark": mark}[sys.argv[1]]()

@@ -1,20 +1,30 @@
-# opteryx.app#583: record the SBOM of a deployed image, and the deploy itself.
+# opteryx.app#583: record a deployed image's SBOM, its Grype findings and the deploy, in
+# opteryx.sbom, as part of the deploy job.
 #
 # Called by every deploy workflow as the step after the deploy succeeds (after promote,
-# where there is a canary). It writes raw records only; the daily job loads them into
-# opteryx.sbom and runs Grype from there. See record.py for the objects it writes.
+# where there is a canary):
 #
 #   - uses: mabel-dev/.github/actions/sbom-record@<sha>
 #     with:
 #       image: us-east1-docker.pkg.dev/mabeldev/cloud-run-source-deploy/jobs-opteryx-app-git:${{ github.sha }}
 #       workload: //run.googleapis.com/projects/mabeldev/locations/us-east1/services/jobs-opteryx-app-git
 #
-# The job must already be authenticated with gcloud (google-github-actions/auth +
-# setup-gcloud) as an identity that can read the image's Artifact Registry repository and
-# get + create objects under gs://mabel_logs/sbom/.
+# Every deploy appends one row to opteryx.sbom.workload_runs_image. The first deploy of a
+# digest also appends opteryx.sbom.image, opteryx.sbom.image_contains_package and
+# opteryx.sbom.findings (Grype, run on the SBOM, not the image). opteryx.sbom.package is a
+# view: SELECT DISTINCT purl, name, version, type FROM opteryx.sbom.image_contains_package.
+# See record.py for the objects in gs://mabel_logs/sbom/.
+#
+# The caller needs:
+#   - gcloud authenticated (google-github-actions/auth + setup-gcloud) as an identity that
+#     can read the image's Artifact Registry repository and get + create objects under
+#     gs://mabel_logs/sbom/;
+#   - `id-token: write`, and its repository registered in authenticate.opteryx
+#     (scripts/register_federated_credential.py) against a client that may write
+#     opteryx.sbom. The uploads authenticate by OIDC; no stored secret.
 
 name: Record SBOM
-description: Generate the image's SBOM once per digest and record the deploy, in gs://mabel_logs/sbom/
+description: SBOM, Grype findings and the deploy, appended to opteryx.sbom
 
 inputs:
   image:
@@ -36,34 +46,126 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install Syft
+    - name: Install Syft, Grype and rugo
       shell: bash
       env:
-        # Pinned so a run is reproducible from its log; bumping it is a reviewed change here.
+        # Pinned so a run is reproducible from its log; bumping one is a reviewed change here.
+        # Grype matches the fleet security scan (.github/workflows/security_scan.yaml).
         SYFT_VERSION: "1.57.2"
         SYFT_SHA256_AMD64: "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
         SYFT_SHA256_ARM64: "8efe605309c98798e1ee0cffdcf8c05ca26819b4cd44c0b03650f1e963e9bdb6"
+        GRYPE_VERSION: "0.122.1"
+        GRYPE_SHA256_AMD64: "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538"
+        GRYPE_SHA256_ARM64: "819e5be3d9516432fedb7b6b56df7306c3a16607606dfc05826eefbb00e471da"
+        RUGO_VERSION: "0.5.12"
       run: |
         case "$RUNNER_ARCH" in
-          X64)   arch=amd64; sha="$SYFT_SHA256_AMD64" ;;
-          ARM64) arch=arm64; sha="$SYFT_SHA256_ARM64" ;;
-          *) echo "::error::no pinned Syft build for runner architecture $RUNNER_ARCH"; exit 1 ;;
+          X64)   arch=amd64; syft_sha="$SYFT_SHA256_AMD64"; grype_sha="$GRYPE_SHA256_AMD64" ;;
+          ARM64) arch=arm64; syft_sha="$SYFT_SHA256_ARM64"; grype_sha="$GRYPE_SHA256_ARM64" ;;
+          *) echo "::error::no pinned Syft/Grype build for runner architecture $RUNNER_ARCH"; exit 1 ;;
         esac
-        tarball="$RUNNER_TEMP/syft.tar.gz"
-        curl -sSfL -o "$tarball" \
-          "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_${arch}.tar.gz"
-        echo "${sha}  $tarball" | sha256sum -c -
-        mkdir -p "$RUNNER_TEMP/syft-bin"
-        tar -xzf "$tarball" -C "$RUNNER_TEMP/syft-bin" syft
-        echo "$RUNNER_TEMP/syft-bin" >> "$GITHUB_PATH"
+        bin="$RUNNER_TEMP/sbom-bin"
+        mkdir -p "$bin"
+        fetch() (  # tool version sha
+          tarball="$RUNNER_TEMP/$1.tar.gz"
+          curl -sSfL -o "$tarball" "https://github.com/anchore/$1/releases/download/v$2/$1_$2_linux_${arch}.tar.gz"
+          echo "$3  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" -C "$bin" "$1"
+        )
+        fetch syft "$SYFT_VERSION" "$syft_sha"
+        fetch grype "$GRYPE_VERSION" "$grype_sha"
+        python3 -m venv "$RUNNER_TEMP/sbom-venv"
+        "$RUNNER_TEMP/sbom-venv/bin/pip" install --no-cache-dir "rugo==$RUGO_VERSION"
+        echo "$bin" >> "$GITHUB_PATH"
+        echo "GRYPE_VERSION=$GRYPE_VERSION" >> "$GITHUB_ENV"
 
-    - name: Record the SBOM and the deploy
+    - name: Generate the SBOM and findings
+      id: prepare
       shell: bash
       env:
         IMAGE: ${{ inputs.image }}
         WORKLOAD: ${{ inputs.workload }}
         PLATFORM: ${{ inputs.platform }}
+        OUT: ${{ runner.temp }}/sbom-out
         SYFT_CHECK_FOR_APP_UPDATE: "false"
+        GRYPE_CHECK_FOR_APP_UPDATE: "false"
       run: |
         syft version
-        TOKEN="$(gcloud auth print-access-token)" python3 "$GITHUB_ACTION_PATH/record.py"
+        grype version
+        grype db update
+        TOKEN="$(gcloud auth print-access-token)" "$RUNNER_TEMP/sbom-venv/bin/python" "$GITHUB_ACTION_PATH/record.py" prepare
+
+    - name: Upload opteryx.sbom.workload_runs_image
+      uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+      with:
+        files: ${{ runner.temp }}/sbom-out/workload_runs_image.parquet
+        to: opteryx.sbom.workload_runs_image
+        auth: oidc
+        version: "0.7.0"
+        declare: |
+          workload_id:VARCHAR
+          digest:VARCHAR
+          repository:VARCHAR
+          commit_sha:VARCHAR
+          run_url:VARCHAR
+          deployed_at:TIMESTAMP
+
+    - name: Upload opteryx.sbom.image
+      if: steps.prepare.outputs.new == 'true'
+      uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+      with:
+        files: ${{ runner.temp }}/sbom-out/image.parquet
+        to: opteryx.sbom.image
+        auth: oidc
+        version: "0.7.0"
+        declare: |
+          digest:VARCHAR
+          image:VARCHAR
+          repository:VARCHAR
+          commit_sha:VARCHAR
+          sbom_object:VARCHAR
+          recorded_at:TIMESTAMP
+
+    - name: Upload opteryx.sbom.image_contains_package
+      if: steps.prepare.outputs.new == 'true'
+      uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+      with:
+        files: ${{ runner.temp }}/sbom-out/image_contains_package.parquet
+        to: opteryx.sbom.image_contains_package
+        auth: oidc
+        version: "0.7.0"
+        declare: |
+          digest:VARCHAR
+          purl:VARCHAR
+          name:VARCHAR
+          version:VARCHAR
+          type:VARCHAR
+          locations:VARCHAR
+
+    - name: Upload opteryx.sbom.findings
+      if: steps.prepare.outputs.new == 'true' && steps.prepare.outputs.findings != '0'
+      uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+      with:
+        files: ${{ runner.temp }}/sbom-out/findings.parquet
+        to: opteryx.sbom.findings
+        auth: oidc
+        version: "0.7.0"
+        declare: |
+          digest:VARCHAR
+          vulnerability_id:VARCHAR
+          severity:VARCHAR
+          purl:VARCHAR
+          name:VARCHAR
+          version:VARCHAR
+          fix_state:VARCHAR
+          fix_versions:VARCHAR
+          aliases:VARCHAR
+          grype_version:VARCHAR
+          scanned_at:TIMESTAMP
+
+    - name: Mark the digest loaded
+      if: steps.prepare.outputs.new == 'true'
+      shell: bash
+      env:
+        DIGEST: ${{ steps.prepare.outputs.digest }}
+      run: TOKEN="$(gcloud auth print-access-token)" python3 "$GITHUB_ACTION_PATH/record.py" mark

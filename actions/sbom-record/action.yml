@@ -1,0 +1,69 @@
+# opteryx.app#583: record the SBOM of a deployed image, and the deploy itself.
+#
+# Called by every deploy workflow as the step after the deploy succeeds (after promote,
+# where there is a canary). It writes raw records only; the daily job loads them into
+# opteryx.sbom and runs Grype from there. See record.py for the objects it writes.
+#
+#   - uses: mabel-dev/.github/actions/sbom-record@<sha>
+#     with:
+#       image: us-east1-docker.pkg.dev/mabeldev/cloud-run-source-deploy/jobs-opteryx-app-git:${{ github.sha }}
+#       workload: //run.googleapis.com/projects/mabeldev/locations/us-east1/services/jobs-opteryx-app-git
+#
+# The job must already be authenticated with gcloud (google-github-actions/auth +
+# setup-gcloud) as an identity that can read the image's Artifact Registry repository and
+# get + create objects under gs://mabel_logs/sbom/.
+
+name: Record SBOM
+description: Generate the image's SBOM once per digest and record the deploy, in gs://mabel_logs/sbom/
+
+inputs:
+  image:
+    description: >-
+      The pushed image, by tag (host/path:tag) or digest (host/path@sha256:...). An index
+      is resolved to its `platform` image, the digest Cloud Run records on a revision.
+    required: true
+  workload:
+    description: >-
+      The Cloud Asset name of what runs the image, e.g.
+      //run.googleapis.com/projects/mabeldev/locations/us-east1/services/<service>.
+      The same id infragraph gives the workload's node.
+    required: true
+  platform:
+    description: The image's platform when `image` is an index.
+    required: false
+    default: linux/amd64
+
+runs:
+  using: composite
+  steps:
+    - name: Install Syft
+      shell: bash
+      env:
+        # Pinned so a run is reproducible from its log; bumping it is a reviewed change here.
+        SYFT_VERSION: "1.57.2"
+        SYFT_SHA256_AMD64: "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
+        SYFT_SHA256_ARM64: "8efe605309c98798e1ee0cffdcf8c05ca26819b4cd44c0b03650f1e963e9bdb6"
+      run: |
+        case "$RUNNER_ARCH" in
+          X64)   arch=amd64; sha="$SYFT_SHA256_AMD64" ;;
+          ARM64) arch=arm64; sha="$SYFT_SHA256_ARM64" ;;
+          *) echo "::error::no pinned Syft build for runner architecture $RUNNER_ARCH"; exit 1 ;;
+        esac
+        tarball="$RUNNER_TEMP/syft.tar.gz"
+        curl -sSfL -o "$tarball" \
+          "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_${arch}.tar.gz"
+        echo "${sha}  $tarball" | sha256sum -c -
+        mkdir -p "$RUNNER_TEMP/syft-bin"
+        tar -xzf "$tarball" -C "$RUNNER_TEMP/syft-bin" syft
+        echo "$RUNNER_TEMP/syft-bin" >> "$GITHUB_PATH"
+
+    - name: Record the SBOM and the deploy
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        WORKLOAD: ${{ inputs.workload }}
+        PLATFORM: ${{ inputs.platform }}
+        SYFT_CHECK_FOR_APP_UPDATE: "false"
+      run: |
+        syft version
+        TOKEN="$(gcloud auth print-access-token)" python3 "$GITHUB_ACTION_PATH/record.py"

@@ -1,0 +1,22 @@
+# This repository's own check of actions/cve-gate: the matcher against its fixture, so a change
+# to match.jq is exercised here before any deploy pins the new SHA.
+name: CVE gate
+
+on:
+  push:
+    paths: ['actions/cve-gate/**', '.github/workflows/cve_gate_self.yaml']
+  pull_request:
+    paths: ['actions/cve-gate/**', '.github/workflows/cve_gate_self.yaml']
+
+permissions:
+  contents: read
+
+jobs:
+  matcher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash actions/cve-gate/test/test.sh

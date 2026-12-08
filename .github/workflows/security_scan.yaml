@@ -429,6 +429,11 @@ jobs:
               return row
 
 
+          def as_list(value):
+              # Semgrep rule metadata gives cwe and owasp as one string or a list of them.
+              return [value] if isinstance(value, str) else value
+
+
           def flatten(tool, report, tree, target):
               rows = []
               if tool == "bandit":
@@ -447,8 +452,8 @@ jobs:
                       rows.append(finding(tool, target, r["check_id"], SEMGREP_SEVERITY[r["extra"]["severity"]], r["extra"]["severity"],
                                           r["path"], start, end, r["extra"]["message"], source(tree, r["path"], start, end),
                                           confidence=meta.get("confidence"),
-                                          cwe=", ".join(c.split(":")[0] for c in meta.get("cwe", [])) or None,
-                                          owasp=", ".join(meta.get("owasp", [])) or None, reference=meta.get("source")))
+                                          cwe=", ".join(c.split(":")[0] for c in as_list(meta.get("cwe", []))) or None,
+                                          owasp=", ".join(as_list(meta.get("owasp", []))) or None, reference=meta.get("source")))
               else:  # grype
                   for m in report["matches"]:
                       v, a = m["vulnerability"], m["artifact"]

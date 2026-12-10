@@ -16,8 +16,10 @@
 # See record.py for the objects in gs://mabel_logs/sbom/.
 #
 # The caller needs:
+#   - to run in the job that built and pushed the image: the SBOM is scanned from the
+#     runner's Docker daemon, not pulled back from the registry (egress on every deploy);
 #   - gcloud authenticated (google-github-actions/auth + setup-gcloud) as an identity that
-#     can read the image's Artifact Registry repository and get + create objects under
+#     can read the image's Artifact Registry manifests and get + create objects under
 #     gs://mabel_logs/sbom/;
 #   - `id-token: write`, and its repository registered in authenticate.opteryx
 #     (scripts/register_federated_credential.py) against a client that may write

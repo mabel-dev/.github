@@ -63,13 +63,6 @@ on:
         type: string
         required: false
         default: ""
-    secrets:
-      XAI_API_KEY:
-        description: >-
-          Unused since the Grok pull request review was removed. Still declared
-          because every caller passes it, and passing a secret the called workflow
-          does not declare fails the run. Remove it once no caller passes it.
-        required: false
 
 permissions:
   contents: read

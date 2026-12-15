@@ -21,9 +21,12 @@
 #   - gcloud authenticated (google-github-actions/auth + setup-gcloud) as an identity that
 #     can read the image's Artifact Registry manifests and get + create objects under
 #     gs://mabel_logs/sbom/;
-#   - `id-token: write`, and its repository registered in authenticate.opteryx
-#     (scripts/register_federated_credential.py) against a client that may write
-#     opteryx.sbom. The uploads authenticate by OIDC; no stored secret.
+#   - `id-token: write`, and a client in authenticate.opteryx that may write
+#     opteryx.sbom: the mabel-dev org binding (refs/heads/main, which is where
+#     deploys run) unless the repository has its own binding, which wins. The
+#     uploads authenticate by OIDC; no stored secret. This is a composite action,
+#     so job_workflow_ref is the caller's deploy workflow, not this file: pin an
+#     org binding by ref, not by workflow, to cover it.
 
 name: Record SBOM
 description: SBOM, Grype findings and the deploy, appended to opteryx.sbom

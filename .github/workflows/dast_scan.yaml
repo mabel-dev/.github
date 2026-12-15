@@ -29,9 +29,11 @@
 #   - a failed upload to Opteryx.
 # Findings never fail the job: by the time this runs the site is already live.
 #
-# Authentication is GitHub OIDC, as in security_scan.yaml. If the caller's
-# federated credential in authenticate.opteryx has a job_workflow_ref
-# constraint, it must also allow this file. Callers grant id-token: write.
+# Authentication is GitHub OIDC, as in security_scan.yaml. It runs on schedule
+# and by hand from main, so the mabel-dev org binding pinned to refs/heads/main
+# covers it. If the caller has its own federated credential with a
+# job_workflow_ref constraint, it must also allow this file. Callers grant
+# id-token: write.
 #
 # The upload is the mabel-dev/opteryx-upload action, which installs the client
 # into its own environment; this job's virtualenv holds only rugo.

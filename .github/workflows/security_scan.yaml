@@ -1,10 +1,18 @@
 #
 # SEC-04 fleet security scan: Bandit (Python), Semgrep and Grype, defined once
 # and called from every mabel-dev repository's own security_scan.yaml, which
-# only owns the triggers (push, pull_request, a daily cron).
+# only owns the triggers (push to main, pull_request, a weekly cron).
 #
-# Every finding from every tool is flattened to one row format and appended to
-# opteryx.ops.pipeline_scan_findings. It replaced the per-repository
+# When it runs:
+#   - pull_request: the whole suite, gated (below); nothing is uploaded.
+#   - on main (a merge, the caller's weekly schedule, or a manual run on main):
+#     the whole suite; every finding is flattened to one row format and appended
+#     to opteryx.ops.pipeline_scan_findings. The weekly run catches CVEs
+#     published since the last merge.
+#   - anything else (a push or manual run on another branch): the job is
+#     skipped, so callers' triggers need no change.
+#
+# The one-row-per-finding upload replaced the per-repository
 # upload_semgrep_results.py / upload_bandit_results.py / upload_grype_results.py
 # scripts (each wrote its own shape to its own dataset; all removed in SEC-04). The README
 # that ships with SEC-04 documents every column.
@@ -12,16 +20,15 @@
 # What fails the job:
 #   - any tool error: a non-zero exit, a missing or unparsable report, or an
 #     error the tool reports inside its own JSON (Bandit lists files it could
-#     not parse there and still exits 0). Every event, schedule included.
-#   - a failed upload to Opteryx.
+#     not parse there and still exits 0). On pull requests and pushes alike.
+#   - a failed upload to Opteryx (runs on main only).
 #   - on pull_request only: a high/critical finding in the merge commit that the
 #     pull request base does not have (see "Evaluate" for the fingerprint).
-# Push and schedule runs report everything and never fail for findings.
+# Runs on main report everything and never fail for findings.
 #
-# Authentication is GitHub OIDC: no stored secret. The calling repository must
-# be registered in authenticate.opteryx (scripts/register_federated_credential.py)
-# against a client that may append to the dataset, with no job_workflow_ref
-# constraint or one naming this file. Callers grant id-token: write. The
+# Authentication is GitHub OIDC: no stored secret. The mabel-dev org-wide binding
+# in authenticate.opteryx, pinned to refs/heads/main, accepts the upload; nothing
+# else needs registering. Callers grant id-token: write. The
 # upload is the mabel-dev/opteryx-upload action, which installs the client into
 # its own environment; this job's virtualenv holds only the scanners and rugo.
 #
@@ -95,6 +102,8 @@ permissions:
 jobs:
   scan:
     name: Bandit, Semgrep, Grype
+    # Pull requests, and anything on main (merge, weekly schedule). See the header.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
@@ -579,7 +588,7 @@ jobs:
         shell: python
         env:
           FINDINGS: ${{ steps.evaluate.outputs.findings }}
-          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          ON_MAIN: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
         run: |
           import os, sys
           from rugo.jsonl import read_jsonl
@@ -607,8 +616,10 @@ jobs:
                   for name, value in values.items():
                       f.write(f"{name}={value}\n")
 
-          if env["FORK"] == "true":
-              print("::notice::Pull request from a fork: GitHub gives it no OIDC token, so nothing is uploaded. The gate still runs.")
+          # Only runs on main are recorded: that is what the dataset describes,
+          # and the only runs the org binding (pinned to refs/heads/main) accepts.
+          if env["ON_MAIN"] != "true":
+              print(f"Not on main ({env['GITHUB_EVENT_NAME']} on {env['GITHUB_REF']}): nothing is uploaded. The gate still runs.")
               output(upload="false")
               sys.exit(0)
           if env["FINDINGS"] == "0":

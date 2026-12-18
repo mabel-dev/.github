@@ -88,7 +88,10 @@ jobs:
       GRYPE_VERSION: "0.122.1"
       GRYPE_SHA256: "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538" # grype_0.122.1_linux_amd64.tar.gz
       RUGO_VERSION: "0.5.12"
-      OPTERYX_UPLOAD_VERSION: "0.7.0"
+      # "local": the client is installed from the pinned action commit below, not
+      # PyPI. 0.7.0 drops client-id on the OIDC exchange; the fix (eb69954) is on
+      # opteryx-upload main but unreleased. Back to a version once one ships it.
+      OPTERYX_UPLOAD_VERSION: "local"
       # The registry ruleset the retired per-repo semgrep_scan.yaml used. It is
       # resolved at run time, so the rules are not pinned by SEMGREP_VERSION.
       SEMGREP_RULES: auto
@@ -411,7 +414,7 @@ jobs:
       # and a re-run will work.
       - name: Upload findings to Opteryx
         if: steps.parquet.outputs.upload == 'true'
-        uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+        uses: mabel-dev/opteryx-upload@89e77ade3ac9f9f44da9f35403413e37ca052f0e # main, with OIDC client-id
         with:
           files: ${{ env.OUT }}/findings.parquet
           to: opteryx.ops.pipeline_scan_findings

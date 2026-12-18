@@ -101,12 +101,17 @@ runs:
         TOKEN="$(gcloud auth print-access-token)" "$RUNNER_TEMP/sbom-venv/bin/python" "$GITHUB_ACTION_PATH/record.py" prepare
 
     - name: Upload opteryx.sbom.workload_runs_image
-      uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+      uses: mabel-dev/opteryx-upload@89e77ade3ac9f9f44da9f35403413e37ca052f0e # main, with OIDC client-id
       with:
         files: ${{ runner.temp }}/sbom-out/workload_runs_image.parquet
         to: opteryx.sbom.workload_runs_image
         auth: oidc
-        version: "0.7.0"
+        # Named, so only opteryx_ci's bindings count: unnamed, the exchange is ambiguous
+        # once another client also binds mabel-dev on main, and is refused (2026-12-18).
+        client-id: opteryx_ci
+        # From the pinned action commit, not PyPI: 0.7.0 drops client-id on the OIDC
+        # exchange. Back to a version once a release carries eb69954.
+        version: local
         declare: |
           workload_id:VARCHAR
           digest:VARCHAR
@@ -117,12 +122,17 @@ runs:
 
     - name: Upload opteryx.sbom.image
       if: steps.prepare.outputs.new == 'true'
-      uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+      uses: mabel-dev/opteryx-upload@89e77ade3ac9f9f44da9f35403413e37ca052f0e # main, with OIDC client-id
       with:
         files: ${{ runner.temp }}/sbom-out/image.parquet
         to: opteryx.sbom.image
         auth: oidc
-        version: "0.7.0"
+        # Named, so only opteryx_ci's bindings count: unnamed, the exchange is ambiguous
+        # once another client also binds mabel-dev on main, and is refused (2026-12-18).
+        client-id: opteryx_ci
+        # From the pinned action commit, not PyPI: 0.7.0 drops client-id on the OIDC
+        # exchange. Back to a version once a release carries eb69954.
+        version: local
         declare: |
           digest:VARCHAR
           image:VARCHAR
@@ -133,12 +143,17 @@ runs:
 
     - name: Upload opteryx.sbom.image_contains_package
       if: steps.prepare.outputs.new == 'true'
-      uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+      uses: mabel-dev/opteryx-upload@89e77ade3ac9f9f44da9f35403413e37ca052f0e # main, with OIDC client-id
       with:
         files: ${{ runner.temp }}/sbom-out/image_contains_package.parquet
         to: opteryx.sbom.image_contains_package
         auth: oidc
-        version: "0.7.0"
+        # Named, so only opteryx_ci's bindings count: unnamed, the exchange is ambiguous
+        # once another client also binds mabel-dev on main, and is refused (2026-12-18).
+        client-id: opteryx_ci
+        # From the pinned action commit, not PyPI: 0.7.0 drops client-id on the OIDC
+        # exchange. Back to a version once a release carries eb69954.
+        version: local
         declare: |
           digest:VARCHAR
           purl:VARCHAR
@@ -149,12 +164,17 @@ runs:
 
     - name: Upload opteryx.sbom.findings
       if: steps.prepare.outputs.new == 'true' && steps.prepare.outputs.findings != '0'
-      uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+      uses: mabel-dev/opteryx-upload@89e77ade3ac9f9f44da9f35403413e37ca052f0e # main, with OIDC client-id
       with:
         files: ${{ runner.temp }}/sbom-out/findings.parquet
         to: opteryx.sbom.findings
         auth: oidc
-        version: "0.7.0"
+        # Named, so only opteryx_ci's bindings count: unnamed, the exchange is ambiguous
+        # once another client also binds mabel-dev on main, and is refused (2026-12-18).
+        client-id: opteryx_ci
+        # From the pinned action commit, not PyPI: 0.7.0 drops client-id on the OIDC
+        # exchange. Back to a version once a release carries eb69954.
+        version: local
         declare: |
           digest:VARCHAR
           vulnerability_id:VARCHAR

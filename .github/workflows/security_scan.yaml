@@ -135,7 +135,10 @@ jobs:
           "$RUNNER_TEMP/scanners/bin/pip" install --no-cache-dir "${pkgs[@]}"
           echo "$RUNNER_TEMP/scanners/bin" >> "$GITHUB_PATH"
 
-          curl -sSfL -o "$RUNNER_TEMP/grype.tar.gz" \
+          # Retried: a runner that cannot reach github.com for a few seconds
+          # (curl exit 7) is a blip, not a reason to fail the scan.
+          curl -sSfL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o "$RUNNER_TEMP/grype.tar.gz" \
             "https://github.com/anchore/grype/releases/download/v${GRYPE_VERSION}/grype_${GRYPE_VERSION}_linux_amd64.tar.gz"
           echo "${GRYPE_SHA256}  $RUNNER_TEMP/grype.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/grype-bin"

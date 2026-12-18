@@ -27,8 +27,10 @@
 # Runs on main report everything and never fail for findings.
 #
 # Authentication is GitHub OIDC: no stored secret. The mabel-dev org-wide binding
-# in authenticate.opteryx, pinned to refs/heads/main, accepts the upload; nothing
-# else needs registering. Callers grant id-token: write. The
+# on the opteryx_ci client in authenticate.opteryx, pinned to refs/heads/main,
+# accepts the upload, and the upload names opteryx_ci so no other client's
+# binding can match; nothing else needs registering. Callers grant
+# id-token: write. The
 # upload is the mabel-dev/opteryx-upload action, which installs the client into
 # its own environment; this job's virtualenv holds only the scanners and rugo.
 #
@@ -418,6 +420,10 @@ jobs:
           # Demanded rather than inferred from whether a token happens to be in
           # the environment: this job has no other way to authenticate.
           auth: oidc
+          # Named, so only opteryx_ci's bindings count. Unnamed, a binding on any
+          # other client that also matches mabel-dev on main makes the exchange
+          # ambiguous and authenticate.opteryx refuses it (2026-12-18).
+          client-id: opteryx_ci
           version: ${{ env.OPTERYX_UPLOAD_VERSION }}
 
       - name: Fail on new high/critical findings

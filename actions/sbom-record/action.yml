@@ -9,6 +9,11 @@
 #       image: us-east1-docker.pkg.dev/mabeldev/cloud-run-source-deploy/jobs-opteryx-app-git:${{ github.sha }}
 #       workload: //run.googleapis.com/projects/mabeldev/locations/us-east1/services/jobs-opteryx-app-git
 #
+# Where the deploy is recorded by a later job than the build (after a canary, on another
+# runner), the build job runs `mode: sbom` after its push: it stores the SBOM from its own
+# Docker daemon and records nothing. The later job then runs the default mode, which reads
+# that SBOM back, so it never pulls the image (worker.opteryx release.yaml does this).
+#
 # Every deploy appends one row to opteryx.sbom.workload_runs_image. The first deploy of a
 # digest also appends opteryx.sbom.image, opteryx.sbom.image_contains_package and
 # opteryx.sbom.findings (Grype, run on the SBOM, not the image). opteryx.sbom.package is a
@@ -16,8 +21,9 @@
 # See record.py for the objects in gs://mabel_logs/sbom/.
 #
 # The caller needs:
-#   - to run in the job that built and pushed the image: the SBOM is scanned from the
-#     runner's Docker daemon, not pulled back from the registry (egress on every deploy);
+#   - to run in the job that built and pushed the image, or after a `mode: sbom` run that
+#     did: the SBOM is scanned from the runner's Docker daemon, not pulled back from the
+#     registry (egress on every deploy);
 #   - gcloud authenticated (google-github-actions/auth + setup-gcloud) as an identity that
 #     can read the image's Artifact Registry manifests and get + create objects under
 #     gs://mabel_logs/sbom/;
@@ -41,8 +47,16 @@ inputs:
     description: >-
       The Cloud Asset name of what runs the image, e.g.
       //run.googleapis.com/projects/mabeldev/locations/us-east1/services/<service>.
-      The same id infragraph gives the workload's node.
-    required: true
+      The same id infragraph gives the workload's node. Required in `record` mode.
+    required: false
+    default: ""
+  mode:
+    description: >-
+      `record` (the deploy, and the image's SBOM, packages and findings on its first deploy)
+      or `sbom` (only store the image's SBOM, from the job that built it, for a later
+      `record` to read back).
+    required: false
+    default: record
   platform:
     description: The image's platform when `image` is an index.
     required: false
@@ -63,7 +77,12 @@ runs:
         GRYPE_SHA256_AMD64: "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538"
         GRYPE_SHA256_ARM64: "819e5be3d9516432fedb7b6b56df7306c3a16607606dfc05826eefbb00e471da"
         RUGO_VERSION: "0.5.12"
+        MODE: ${{ inputs.mode }}
       run: |
+        case "$MODE" in
+          record|sbom) ;;
+          *) echo "::error::mode must be record or sbom, got '$MODE'"; exit 1 ;;
+        esac
         case "$RUNNER_ARCH" in
           X64)   arch=amd64; syft_sha="$SYFT_SHA256_AMD64"; grype_sha="$GRYPE_SHA256_AMD64" ;;
           ARM64) arch=arm64; syft_sha="$SYFT_SHA256_ARM64"; grype_sha="$GRYPE_SHA256_ARM64" ;;
@@ -84,7 +103,20 @@ runs:
         echo "$bin" >> "$GITHUB_PATH"
         echo "GRYPE_VERSION=$GRYPE_VERSION" >> "$GITHUB_ENV"
 
+    - name: Generate and store the SBOM
+      if: inputs.mode == 'sbom'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        PLATFORM: ${{ inputs.platform }}
+        OUT: ${{ runner.temp }}/sbom-out
+        SYFT_CHECK_FOR_APP_UPDATE: "false"
+      run: |
+        syft version
+        TOKEN="$(gcloud auth print-access-token)" "$RUNNER_TEMP/sbom-venv/bin/python" "$GITHUB_ACTION_PATH/record.py" sbom
+
     - name: Generate the SBOM and findings
+      if: inputs.mode == 'record'
       id: prepare
       shell: bash
       env:
@@ -101,6 +133,7 @@ runs:
         TOKEN="$(gcloud auth print-access-token)" "$RUNNER_TEMP/sbom-venv/bin/python" "$GITHUB_ACTION_PATH/record.py" prepare
 
     - name: Upload opteryx.sbom.workload_runs_image
+      if: inputs.mode == 'record'
       uses: mabel-dev/opteryx-upload@89e77ade3ac9f9f44da9f35403413e37ca052f0e # main, with OIDC client-id
       with:
         files: ${{ runner.temp }}/sbom-out/workload_runs_image.parquet
